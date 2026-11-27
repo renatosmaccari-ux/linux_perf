@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Cria grupos de ACL em etc/web_config/users.json (LPAR2RRD/STOR2RRD).
+
+Cada grupo recebe um ACL por Custom Group (ACL.cgroups), no mesmo formato do
+grupo 'admins'. Nao altera usuarios, senhas, 'admins' nem 'ReadOnly'.
+
+  acl-grupos.py --grupo Power-AIX=IBM-LPAR,IBM-Pool --grupo Virtualizacao=RHV
+  acl-grupos.py --grupo Power-AIX=IBM-LPAR,IBM-Pool --aplicar
+
+Sem --aplicar apenas mostra o que faria (nada e gravado).
+"""
+import argparse, copy, hashlib, json, os, shutil, sys, tempfile, time
+
+RESERVADOS = ("admins", "ReadOnly")
+
+
+def sha(p):
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def carrega(p):
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def customs_existentes(cfgdir):
+    nomes = set()
+    p = os.path.join(cfgdir, "custom_groups.cfg")
+    if not os.path.isfile(p):
+        return None
+    with open(p, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            c = ln.split(":")
+            if len(c) >= 4:
+                nomes.add(c[3])
+    return nomes
+
+
+def parse_grupos(itens):
+    out = {}
+    for it in itens:
+        if "=" not in it:
+            sys.exit("erro: --grupo '%s' deve ser Nome=cgrupo1,cgrupo2" % it)
+        nome, lst = it.split("=", 1)
+        nome = nome.strip()
+        cg = [x.strip() for x in lst.split(",") if x.strip()]
+        if not nome or not cg:
+            sys.exit("erro: --grupo '%s' sem nome ou sem custom group" % it)
+        if nome in RESERVADOS:
+            sys.exit("erro: '%s' e grupo original e nao e alterado por este script" % nome)
+        if "*" in nome or "*" in "".join(cg):
+            sys.exit("erro: '*' nao e aceito (liberaria tudo)")
+        out[nome] = cg
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", default=os.environ.get("INPUTDIR", "/home/lpar2rrd/lpar2rrd"))
+    ap.add_argument("--grupo", action="append", default=[], metavar="Nome=cg1,cg2")
+    ap.add_argument("--desc", action="append", default=[], metavar="Nome=texto")
+    ap.add_argument("--atualizar", action="store_true", help="troca o ACL de grupo ja existente")
+    ap.add_argument("--forcar-cgroup", action="store_true", help="aceita custom group inexistente")
+    ap.add_argument("--aplicar", action="store_true")
+    a = ap.parse_args()
+    if not a.grupo:
+        ap.error("informe ao menos um --grupo")
+
+    cfgdir = os.path.join(a.base, "etc", "web_config")
+    arq = os.path.join(cfgdir, "users.json")
+    if not os.path.isfile(arq):
+        sys.exit("erro: %s nao existe" % arq)
+    novos = parse_grupos(a.grupo)
+    descs = dict(d.split("=", 1) for d in a.desc if "=" in d)
+
+    existentes = customs_existentes(cfgdir)
+    if existentes is None:
+        print("aviso: custom_groups.cfg nao encontrado; nomes nao validados")
+    else:
+        ruins = sorted({c for cg in novos.values() for c in cg} - existentes)
+        if ruins and not a.forcar_cgroup:
+            sys.exit("erro: custom group inexistente: %s\n  existentes: %s"
+                     % (", ".join(ruins), ", ".join(sorted(existentes))))
+
+    antes_hash = sha(arq)
+    orig = carrega(arq)
+    if not isinstance(orig.get("groups"), dict):
+        sys.exit("erro: users.json sem o bloco 'groups'; nada alterado")
+    novo = copy.deepcopy(orig)
+    mudou = []
+    for nome, cg in novos.items():
+        g = novo["groups"].get(nome)
+        acl = {"lpars": {}, "vms": {}, "pools": {}, "cgroups": cg, "solo": {}}
+        if g is None:
+            novo["groups"][nome] = {"ACL": acl, "description": descs.get(nome, "Grupo " + nome)}
+            mudou.append("criar   %-20s cgroups=%s" % (nome, cg))
+        elif g.get("ACL", {}).get("cgroups") == cg and nome not in descs:
+            print("igual   %-20s (ja existe com o mesmo ACL)" % nome)
+        elif a.atualizar:
+            g["ACL"] = acl if "ACL" not in g else dict(g["ACL"], cgroups=cg)
+            if nome in descs:
+                g["description"] = descs[nome]
+            mudou.append("atualiz %-20s cgroups=%s" % (nome, cg))
+        else:
+            print("existe  %-20s com ACL diferente; use --atualizar para trocar" % nome)
+    for m in mudou:
+        print(m)
+    if not mudou:
+        print("nada a fazer.")
+        return 0
+    if not a.aplicar:
+        print("\n(simulacao) nada foi gravado. Rode de novo com --aplicar.")
+        return 0
+
+    # nada mudou fora dos grupos alvo?
+    for k in orig:
+        if k != "groups" and orig[k] != novo[k]:
+            sys.exit("erro interno: bloco '%s' mudou; abortado" % k)
+    for g in orig["groups"]:
+        if g not in novos and orig["groups"][g] != novo["groups"][g]:
+            sys.exit("erro interno: grupo '%s' mudou; abortado" % g)
+
+    st = os.stat(arq)
+    bak = "%s.bak-%s" % (arq, time.strftime("%Y%m%d_%H%M%S"))
+    shutil.copy2(arq, bak)
+    fd, tmp = tempfile.mkstemp(prefix=".users.json.", dir=cfgdir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(novo, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        if carrega(tmp) != novo:
+            raise RuntimeError("releitura do temporario difere do esperado")
+        os.chmod(tmp, st.st_mode & 0o7777)
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        if sha(arq) != antes_hash:
+            raise RuntimeError("users.json mudou durante a execucao (outra gravacao); nada foi trocado")
+        os.replace(tmp, arq)
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        sys.exit("erro: %s\n  users.json original intacto; backup em %s" % (e, bak))
+
+    try:
+        fim = carrega(arq)
+        assert fim == novo
+    except Exception:
+        shutil.copy2(bak, arq)
+        sys.exit("erro: verificacao final falhou; users.json restaurado de %s" % bak)
+    print("\ngravado: %s\nbackup:  %s\ndono/permissao preservados." % (arq, bak))
+    print("Restaurar: cp -p %s %s" % (bak, arq))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

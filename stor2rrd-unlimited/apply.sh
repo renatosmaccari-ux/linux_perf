@@ -1183,6 +1183,8 @@ if [ "$VENDORFIX" -eq 1 ]; then
     "diz o que da pagina Topologia falta e por que o grafo pode estar vazio"
   instala_ferramenta "diagnostico-acl.sh" \
     "confere a infraestrutura de usuarios e ACL (somente leitura)"
+  instala_ferramenta "acl-grupos.py" \
+    "cria grupos de ACL por Custom Group no users.json (simulacao por padrao)"
 fi
 
 PARCIAL=0
