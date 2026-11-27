@@ -12,6 +12,7 @@ Sem --aplicar apenas mostra o que faria (nada e gravado).
 import argparse, copy, hashlib, json, os, shutil, sys, tempfile, time
 
 RESERVADOS = ("admins", "ReadOnly")
+SECOES = ("power", "vmware", "solo", "linux")  # "cgroup" nunca: liberaria todos os custom groups
 
 
 def sha(p):
@@ -63,6 +64,8 @@ def main():
     ap.add_argument("--base", default=os.environ.get("INPUTDIR", "/home/lpar2rrd/lpar2rrd"))
     ap.add_argument("--grupo", action="append", default=[], metavar="Nome=cg1,cg2")
     ap.add_argument("--desc", action="append", default=[], metavar="Nome=texto")
+    ap.add_argument("--secao", action="append", default=[], metavar="Nome=power,linux",
+                    help="secoes inteiras liberadas ao grupo: %s" % ", ".join(SECOES))
     ap.add_argument("--remover", action="append", default=[], metavar="Nome",
                     help="remove grupo sem membros (recusa se houver usuarios nele)")
     ap.add_argument("--atualizar", action="store_true", help="troca o ACL de grupo ja existente")
@@ -80,6 +83,18 @@ def main():
     for r in a.remover:
         if r in RESERVADOS or r in novos:
             sys.exit("erro: nao e possivel remover '%s'" % r)
+    secoes = {}
+    for it in a.secao:
+        if "=" not in it:
+            sys.exit("erro: --secao '%s' deve ser Nome=power,linux" % it)
+        n, lst = it.split("=", 1)
+        sc = [x.strip() for x in lst.split(",") if x.strip()]
+        if n not in novos:
+            sys.exit("erro: --secao '%s' sem --grupo correspondente" % n)
+        ruim = [x for x in sc if x not in SECOES]
+        if ruim or not sc:
+            sys.exit("erro: secao invalida %s (validas: %s; 'cgroup' e recusada)" % (ruim or sc, ", ".join(SECOES)))
+        secoes[n] = {x: True for x in sc}
     descs = dict(d.split("=", 1) for d in a.desc if "=" in d)
 
     existentes = customs_existentes(cfgdir)
@@ -100,16 +115,22 @@ def main():
     for nome, cg in novos.items():
         g = novo["groups"].get(nome)
         acl = {"lpars": {}, "vms": {}, "pools": {}, "cgroups": cg, "solo": {}}
+        sec = secoes.get(nome)
+        if sec:
+            acl["sections"] = sec
         if g is None:
             novo["groups"][nome] = {"ACL": acl, "description": descs.get(nome, "Grupo " + nome)}
-            mudou.append("criar   %-20s cgroups=%s" % (nome, cg))
-        elif g.get("ACL", {}).get("cgroups") == cg and nome not in descs:
+            mudou.append("criar   %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(sec or {})))
+        elif (g.get("ACL", {}).get("cgroups") == cg and nome not in descs
+              and (sec is None or g.get("ACL", {}).get("sections") == sec)):
             print("igual   %-20s (ja existe com o mesmo ACL)" % nome)
         elif a.atualizar:
             g["ACL"] = acl if "ACL" not in g else dict(g["ACL"], cgroups=cg)
+            if sec:
+                g["ACL"]["sections"] = sec
             if nome in descs:
                 g["description"] = descs[nome]
-            mudou.append("atualiz %-20s cgroups=%s" % (nome, cg))
+            mudou.append("atualiz %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(sec or {})))
         else:
             print("existe  %-20s com ACL diferente; use --atualizar para trocar" % nome)
     for r in a.remover:
