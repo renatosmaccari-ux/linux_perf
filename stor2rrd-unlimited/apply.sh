@@ -1181,6 +1181,8 @@ if [ "$VENDORFIX" -eq 1 ]; then
     "espalha os coletores pelos minutos, para nao gravarem todos de uma vez"
   instala_ferramenta "verifica-topologia.sh" \
     "diz o que da pagina Topologia falta e por que o grafo pode estar vazio"
+  instala_ferramenta "diagnostico-acl.sh" \
+    "confere a infraestrutura de usuarios e ACL (somente leitura)"
 fi
 
 PARCIAL=0
