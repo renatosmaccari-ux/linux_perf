@@ -95,6 +95,17 @@ if [ -f "$HT" ]; then
   else
     ok "AuthUserFile aponta para $esperado"
   fi
+  # Com o .htaccess ATIVO, um AuthUserFile que nao abre nao deixa ninguem entrar:
+  # o Apache responde 500 ("could not open password file") a todo o diretorio,
+  # inclusive para quem tem usuario - exatamente "sumiu tudo, ate o admin".
+  if [ -n "$UF" ] && [ ! -f "$UF" ]; then
+    ativo=""; [ -f "$INPUTDIR/www/.htaccess" ] && ativo=1; [ -n "$CGIDIR" ] && [ -f "$CGIDIR/.htaccess" ] && ativo=1
+    if [ -n "$ativo" ]; then
+      falta "o AuthUserFile $UF NAO EXISTE e o .htaccess esta ativo em www/ ou no cgi: o Apache responde 500 a tudo. Desative o .htaccess (mv .htaccess .htaccess.off) ate criar o arquivo"
+    else
+      aviso "o AuthUserFile $UF nao existe (ainda sem efeito: nao ha .htaccess ativo em www/ nem no cgi)"
+    fi
+  fi
 fi
 
 HU="$INPUTDIR/etc/web_config/htusers.cfg"
@@ -104,7 +115,11 @@ if [ -f "$HU" ]; then
   [ "$r" = 1 ] && falta "'$WEBU' nao le htusers.cfg: o Apache nao consegue autenticar ninguem"
   [ "$r" = 0 ] && ok "'$WEBU' le htusers.cfg"
 else
-  aviso "etc/web_config/htusers.cfg nao existe. O manual indica o login inicial admin/admin, o que pressupoe que o arquivo exista; o texto consultado nao diz se ele vem com o produto ou e criado na ativacao"
+  if [ -f "$INPUTDIR/www/.htaccess" ] || { [ -n "$CGIDIR" ] && [ -f "$CGIDIR/.htaccess" ]; }; then
+    falta "etc/web_config/htusers.cfg nao existe e o .htaccess esta ativo: sem usuarios ninguem autentica e o Apache responde 500. O manual indica o login inicial admin/admin, o que pressupoe o arquivo; o texto consultado nao diz se ele vem com o produto ou e criado na ativacao"
+  else
+    aviso "etc/web_config/htusers.cfg nao existe (ainda sem efeito: nao ha .htaccess ativo). O manual indica o login inicial admin/admin, o que pressupoe o arquivo; nao diz se ele vem com o produto"
+  fi
 fi
 
 # ---------------------------------------------- 4. gestao de usuarios no produto
@@ -124,10 +139,14 @@ else falta "nao achei codigo de gestao de usuarios (nenhuma referencia a htusers
 tit "Apache"
 HTTPD=""; for c in httpd apache2 apachectl apache2ctl; do command -v "$c" >/dev/null 2>&1 && HTTPD=$c && break; done
 [ -n "$HTTPD" ] && ok "servidor web: $(command -v "$HTTPD")" || falta "nenhum httpd/apache2 no PATH"
-if [ -n "$HTTPD" ]; then
-  mods=$("$HTTPD" -M 2>/dev/null | awk '{print $1}')
+# HTTPD_M existe para teste: substitui a saida de "httpd -M"
+if [ -n "${HTTPD_M:-}" ]; then MODS=$(printf '%s\n' "$HTTPD_M")
+elif [ -n "$HTTPD" ]; then MODS=$("$HTTPD" -M 2>/dev/null | awk '{print $1}')
+else MODS=""; fi
+tem_mod() { printf '%s\n' "$MODS" | grep -qx "$1"; }
+if [ -n "$MODS" ]; then
   for m in auth_basic_module authn_file_module authz_user_module authz_core_module; do
-    printf '%s\n' "$mods" | grep -qx "$m" && ok "modulo $m carregado" || falta "modulo $m nao aparece em '$HTTPD -M' (a autenticacao basica precisa dele)"
+    tem_mod "$m" && ok "modulo $m carregado" || falta "modulo $m nao aparece em '$HTTPD -M' (a autenticacao basica precisa dele)"
   done
 fi
 command -v getenforce >/dev/null 2>&1 && echo "     SELinux: $(getenforce 2>/dev/null)"
@@ -140,33 +159,36 @@ for d in $APACHE_CONF; do
     [ -f "$f" ] && grep -qiE 'lpar2rrd|stor2rrd' "$f" 2>/dev/null && CONFS="$CONFS $f"
   done
 done
+
+# AllowOverride (em minusculas) do <Directory> $1, ou vazio se nao houver
+ao_de() {
+  # shellcheck disable=SC2086
+  awk -v alvo="$1" '
+    tolower($1) ~ /^<directory/ { d=$2; gsub(/[">]/, "", d); sub(/\/$/, "", d); dentro=(d==alvo); next }
+    tolower($1) ~ /^<\/directory/ { dentro=0; next }
+    dentro && tolower($1)=="allowoverride" { $1=""; print tolower($0); exit }' $CONFS 2>/dev/null
+}
+
+AO_WWW=""; AO_CGI=""
 if [ -z "$CONFS" ]; then
   falta "nenhum .conf do Apache menciona lpar2rrd/stor2rrd (procurado em: $APACHE_CONF)"
 else
   for f in $CONFS; do echo "  -- $f ($(meta "$f"))"; done
-  # AllowOverride de cada <Directory> do produto: sem AuthConfig e FileInfo o
-  # Apache IGNORA o .htaccess e nunca pede usuario e senha
+  # sem AuthConfig e FileInfo o Apache nao aceita as diretivas do .htaccess
   for alvo in "$INPUTDIR/www" ${CGIDIR:+"$CGIDIR"}; do
-    rot="${alvo#$INPUTDIR/}"
-    # shellcheck disable=SC2086
-    val=$(awk -v alvo="$alvo" '
-      tolower($1) ~ /^<directory/ { d=$2; gsub(/[">]/, "", d); sub(/\/$/, "", d); dentro=(d==alvo); next }
-      tolower($1) ~ /^<\/directory/ { dentro=0; next }
-      dentro && tolower($1)=="allowoverride" { $1=""; print; exit }' $CONFS 2>/dev/null)
+    rot="${alvo#$INPUTDIR/}"; val=$(ao_de "$alvo")
+    [ "$alvo" = "$INPUTDIR/www" ] && AO_WWW="$val" || AO_CGI="$val"
     if [ -z "$val" ]; then
       falta "nao achei um <Directory \"$alvo\"> com AllowOverride no Apache (passo 1 do manual)"
     else
-      v=$(printf '%s' "$val" | tr 'A-Z' 'a-z')
-      case "$v" in
-        *all*) ok "$rot: AllowOverride$val" ;;
-        *authconfig*fileinfo*|*fileinfo*authconfig*) ok "$rot: AllowOverride$val" ;;
-        *) falta "$rot: AllowOverride$val - o manual exige 'AuthConfig FileInfo'; sem isso o .htaccess e ignorado e nao ha login" ;;
+      case "$val" in
+        *all*|*authconfig*fileinfo*|*fileinfo*authconfig*) ok "$rot: AllowOverride$val" ;;
+        *) falta "$rot: AllowOverride$val - o manual exige 'AuthConfig FileInfo'" ;;
       esac
     fi
   done
   grep -hqiE '^[[:space:]]*Alias[[:space:]]+/(lpar|stor)2rrd[[:space:]]' $CONFS && ok "Alias /lpar2rrd presente" || aviso "nenhum 'Alias /lpar2rrd' nos .conf encontrados"
   grep -hqiE '^[[:space:]]*ScriptAlias[[:space:]]+/(lpar|stor)2rrd-cgi' $CONFS && ok "ScriptAlias /lpar2rrd-cgi/ presente" || aviso "nenhum 'ScriptAlias /lpar2rrd-cgi/' nos .conf encontrados"
-  echo "  -- Apache reiniciado depois da ultima alteracao dos .conf?"
   pid=$(cat /var/run/httpd/httpd.pid /var/run/httpd.pid /var/run/apache2/apache2.pid 2>/dev/null | head -1)
   if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
     ini=$(stat -c %Y "/proc/$pid" 2>/dev/null)
@@ -174,10 +196,94 @@ else
       m=$(stat -c %Y "$f" 2>/dev/null)
       [ -n "$ini" ] && [ -n "$m" ] && [ "$m" -gt "$ini" ] && falta "$f foi alterado DEPOIS de o Apache iniciar: reinicie (apachectl restart)"
     done
-    ok "conferido contra o inicio do processo (pid $pid)"
   else
     aviso "nao consegui ler o pid do Apache para comparar com a data dos .conf"
   fi
+fi
+
+# ------------------------------------------- o .htaccess cabe no que o Apache aceita?
+# Uma diretiva que o AllowOverride nao libera, ou de um modulo que nao esta
+# carregado, faz o Apache responder 500 a TODA requisicao do diretorio - o
+# sintoma de "sumiu tudo, ate o admin". Cada diretiva exige uma categoria de
+# AllowOverride e, em geral, um modulo.
+tit "o .htaccess e aceito pelo Apache?"
+if [ ! -f "$HT" ]; then
+  aviso "sem html/.htaccess para analisar"
+else
+  # saida: diretiva|categoria|modulo ("-" quando e do nucleo)
+  grep -vE '^[[:space:]]*(#|$)' "$HT" | awk '
+    { d=tolower($1); a=tolower($2);
+      if (d ~ /^<(files|filesmatch|limit|limitexcept|ifmodule|ifdefine|if)/) { print $1 "|(bloco)|-"; next }
+      if (d=="authtype")          print $1 "|authconfig|" (a=="basic"?"auth_basic_module":(a=="digest"?"auth_digest_module":"-"))
+      else if (d=="authname")     print $1 "|authconfig|-"
+      else if (d=="authuserfile") print $1 "|authconfig|authn_file_module"
+      else if (d=="authgroupfile")print $1 "|authconfig|authz_groupfile_module"
+      else if (d=="authbasicprovider") print $1 "|authconfig|auth_basic_module"
+      else if (d=="authmerging")  print $1 "|authconfig|authz_core_module"
+      else if (d=="satisfy")      print $1 "|authconfig|access_compat_module"
+      else if (d=="require") {
+        m="authz_core_module"
+        if (a=="valid-user" || a=="user") m="authz_user_module"
+        else if (a=="group") m="authz_groupfile_module"
+        else if (a=="ip" || a=="host") m="authz_host_module"
+        print $1 " " $2 "|authconfig|" m }
+      else if (d=="order" || d=="allow" || d=="deny") print $1 "|limit|access_compat_module"
+      else if (d=="options")      print $1 "|options|-"
+      else if (d ~ /^rewrite/)    print $1 "|fileinfo|rewrite_module"
+      else if (d=="header" || d=="requestheader") print $1 "|fileinfo|headers_module"
+      else if (d=="setenv" || d=="unsetenv") print $1 "|fileinfo|env_module"
+      else if (d=="setenvif")     print $1 "|fileinfo|setenvif_module"
+      else if (d=="errordocument") print $1 "|fileinfo|-"
+      else if (d=="addtype" || d=="addhandler" || d=="addcharset" || d=="addencoding") print $1 "|fileinfo|mime_module"
+      else if (d=="sethandler" || d=="forcetype") print $1 "|fileinfo|-"
+      else print $1 "|?|?"
+    }' | sort -u > "${TMPDIR:-/tmp}/.acl-dir.$$"
+  ruins=0
+  while IFS='|' read -r dir cat mod; do
+    [ "$cat" = "(bloco)" ] && continue
+    if [ "$cat" = "?" ]; then aviso "diretiva '$dir' no .htaccess: nao sei classificar, confira a mao"; continue; fi
+    # categoria liberada nos dois diretorios?
+    for par in "www:$AO_WWW" "cgi:$AO_CGI"; do
+      onde=${par%%:*}; ao=${par#*:}
+      [ -n "$ao" ] || continue
+      case "$ao" in *all*|*"$cat"*) : ;; *)
+        falta "'$dir' exige AllowOverride $cat, que $onde nao libera (AllowOverride$ao): o Apache responde 500 a todo o diretorio"; ruins=1 ;;
+      esac
+    done
+    if [ "$mod" != "-" ] && [ -n "$MODS" ] && ! tem_mod "$mod"; then
+      falta "'$dir' exige o modulo $mod, que nao esta carregado: o Apache responde 500 (Invalid command)"; ruins=1
+    fi
+  done < "${TMPDIR:-/tmp}/.acl-dir.$$"
+  rm -f "${TMPDIR:-/tmp}/.acl-dir.$$"
+  [ "$ruins" -eq 0 ] && ok "toda diretiva do .htaccess tem categoria de AllowOverride e modulo disponiveis"
+fi
+
+# ---------------------------------------------------------------- sonda HTTP
+tit "o que o Apache responde agora"
+if command -v curl >/dev/null 2>&1; then
+  for u in http://127.0.0.1/lpar2rrd/ http://127.0.0.1/lpar2rrd-cgi/ https://127.0.0.1/lpar2rrd/; do
+    c=$(curl -sk -o /dev/null -m 8 -w '%{http_code}' "$u" 2>/dev/null)
+    case "$c" in
+      200|301|302|401) echo "     $u -> $c" ;;
+      000|"")          echo "     $u -> sem resposta" ;;
+      *)               falta "$u -> $c" ;;
+    esac
+  done
+  echo "     (401 = pede usuario e senha: o esperado depois da ativacao. 500 = erro de configuracao. 403 = permissao.)"
+else
+  aviso "curl ausente; teste a mao: curl -sk -o /dev/null -w '%{http_code}' http://127.0.0.1/lpar2rrd/"
+fi
+
+tit "ultimos erros do Apache sobre este assunto"
+ERRLOG=""
+for f in /var/log/httpd/error_log /var/log/apache2/error.log /var/log/httpd/error.log; do [ -f "$f" ] && ERRLOG=$f && break; done
+[ -z "$ERRLOG" ] && ERRLOG=$(find /var -maxdepth 4 -name 'error_log' -o -maxdepth 4 -name 'error.log' 2>/dev/null | head -1)
+if [ -n "$ERRLOG" ]; then
+  echo "     $ERRLOG"
+  tail -n 600 "$ERRLOG" 2>/dev/null | grep -iE 'htaccess|htusers|password file|AH01620|AH00526|AH01797|AH01618|AH01630|AH10105|lpar2rrd' \
+    | tail -15 | cut -c1-240 | sed 's/^/     /'
+else
+  aviso "nao achei o error_log do Apache (find /var -name error_log)"
 fi
 
 # ------------------------------------------------------------------ resumo
