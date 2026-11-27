@@ -63,18 +63,23 @@ def main():
     ap.add_argument("--base", default=os.environ.get("INPUTDIR", "/home/lpar2rrd/lpar2rrd"))
     ap.add_argument("--grupo", action="append", default=[], metavar="Nome=cg1,cg2")
     ap.add_argument("--desc", action="append", default=[], metavar="Nome=texto")
+    ap.add_argument("--remover", action="append", default=[], metavar="Nome",
+                    help="remove grupo sem membros (recusa se houver usuarios nele)")
     ap.add_argument("--atualizar", action="store_true", help="troca o ACL de grupo ja existente")
     ap.add_argument("--forcar-cgroup", action="store_true", help="aceita custom group inexistente")
     ap.add_argument("--aplicar", action="store_true")
     a = ap.parse_args()
-    if not a.grupo:
-        ap.error("informe ao menos um --grupo")
+    if not a.grupo and not a.remover:
+        ap.error("informe ao menos um --grupo ou --remover")
 
     cfgdir = os.path.join(a.base, "etc", "web_config")
     arq = os.path.join(cfgdir, "users.json")
     if not os.path.isfile(arq):
         sys.exit("erro: %s nao existe" % arq)
     novos = parse_grupos(a.grupo)
+    for r in a.remover:
+        if r in RESERVADOS or r in novos:
+            sys.exit("erro: nao e possivel remover '%s'" % r)
     descs = dict(d.split("=", 1) for d in a.desc if "=" in d)
 
     existentes = customs_existentes(cfgdir)
@@ -107,6 +112,16 @@ def main():
             mudou.append("atualiz %-20s cgroups=%s" % (nome, cg))
         else:
             print("existe  %-20s com ACL diferente; use --atualizar para trocar" % nome)
+    for r in a.remover:
+        if r not in novo["groups"]:
+            print("ausente %-20s (nada a remover)" % r)
+            continue
+        membros = sorted(u for u, v in (novo.get("users") or {}).items()
+                         if isinstance(v, dict) and r in (v.get("groups") or []))
+        if membros:
+            sys.exit("erro: grupo '%s' tem usuarios (%s); mova-os antes de remover" % (r, ", ".join(membros)))
+        del novo["groups"][r]
+        mudou.append("remover %-20s (sem membros)" % r)
     for m in mudou:
         print(m)
     if not mudou:
@@ -121,7 +136,7 @@ def main():
         if k != "groups" and orig[k] != novo[k]:
             sys.exit("erro interno: bloco '%s' mudou; abortado" % k)
     for g in orig["groups"]:
-        if g not in novos and orig["groups"][g] != novo["groups"][g]:
+        if g not in novos and g not in a.remover and orig["groups"][g] != novo["groups"][g]:
             sys.exit("erro interno: grupo '%s' mudou; abortado" % g)
 
     st = os.stat(arq)
