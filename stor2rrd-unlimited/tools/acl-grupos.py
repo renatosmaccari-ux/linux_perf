@@ -12,7 +12,12 @@ Sem --aplicar apenas mostra o que faria (nada e gravado).
 import argparse, copy, hashlib, json, os, shutil, sys, tempfile, time
 
 RESERVADOS = ("admins", "ReadOnly")
-SECOES = ("power", "vmware", "solo", "linux")  # "cgroup" nunca: liberaria todos os custom groups
+# chaves de ACL.sections gravadas pela interface do produto (users.json)
+TODAS_SECOES = ("cgroup", "power", "cmc", "vmware", "nutanix", "proxmox", "fusioncompute", "ovirt",
+                "xen", "hyperv", "solaris", "oraclevm", "linux", "aws", "azure", "gcloud",
+                "cloudstack", "kubernetes", "openshift", "docker", "oracledb", "postgres",
+                "sqlserver", "db2", "solo")
+SECOES = tuple(x for x in TODAS_SECOES if x != "cgroup")  # "cgroup" nunca: liberaria todos os custom groups
 
 
 def sha(p):
@@ -94,7 +99,7 @@ def main():
         ruim = [x for x in sc if x not in SECOES]
         if ruim or not sc:
             sys.exit("erro: secao invalida %s (validas: %s; 'cgroup' e recusada)" % (ruim or sc, ", ".join(SECOES)))
-        secoes[n] = {x: True for x in sc}
+        secoes[n] = {k: (k in sc) for k in TODAS_SECOES}
     descs = dict(d.split("=", 1) for d in a.desc if "=" in d)
 
     existentes = customs_existentes(cfgdir)
@@ -120,7 +125,7 @@ def main():
             acl["sections"] = sec
         if g is None:
             novo["groups"][nome] = {"ACL": acl, "description": descs.get(nome, "Grupo " + nome)}
-            mudou.append("criar   %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(sec or {})))
+            mudou.append("criar   %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(k for k, v in (sec or {}).items() if v)))
         elif (g.get("ACL", {}).get("cgroups") == cg and nome not in descs
               and (sec is None or g.get("ACL", {}).get("sections") == sec)):
             print("igual   %-20s (ja existe com o mesmo ACL)" % nome)
@@ -130,7 +135,7 @@ def main():
                 g["ACL"]["sections"] = sec
             if nome in descs:
                 g["description"] = descs[nome]
-            mudou.append("atualiz %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(sec or {})))
+            mudou.append("atualiz %-20s cgroups=%s secoes=%s" % (nome, cg, sorted(k for k, v in (sec or {}).items() if v)))
         else:
             print("existe  %-20s com ACL diferente; use --atualizar para trocar" % nome)
     for r in a.remover:
