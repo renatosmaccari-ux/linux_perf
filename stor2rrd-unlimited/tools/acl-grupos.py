@@ -9,7 +9,7 @@ grupo 'admins'. Nao altera usuarios, senhas, 'admins' nem 'ReadOnly'.
 
 Sem --aplicar apenas mostra o que faria (nada e gravado).
 """
-import argparse, copy, csv, hashlib, json, os, shutil, sys, tempfile, time
+import argparse, copy, csv, hashlib, json, os, re, shutil, sys, tempfile, time
 
 RESERVADOS = ("admins", "ReadOnly")
 # chaves de ACL.sections gravadas pela interface do produto (users.json)
@@ -40,7 +40,7 @@ def customs_existentes(cfgdir):
             ln = ln.strip()
             if not ln or ln.startswith("#"):
                 continue
-            c = ln.split(":")
+            c = re.split(r"(?<!\\):", ln)  # o produto grava ':' dentro do regex como '\:'
             if len(c) >= 4:
                 nomes.add(c[3])
     return nomes
@@ -131,8 +131,9 @@ def main():
     else:
         ruins = sorted({c for cg in novos.values() for c in cg} - existentes)
         if ruins and not a.forcar_cgroup:
-            sys.exit("erro: custom group inexistente: %s\n  existentes: %s"
-                     % (", ".join(ruins), ", ".join(sorted(existentes))))
+            sys.exit("erro: custom group inexistente: %s\n  existentes (%d): %s"
+                     % (", ".join(ruins), len(existentes),
+                        ", ".join(sorted(x for x in existentes if len(x) <= 40)[:40])))
 
     antes_hash = sha(arq)
     orig = carrega(arq)
