@@ -151,41 +151,24 @@ except Exception as e:
 fi
 
 if [ -z "$erro_json" ]; then
-  # A pagina busca topologia.json relativo a sua propria URL, ou seja, do
-  # diretorio web - nao de topology/. Se esta copia falhar, o mapa novo existe
-  # mas ninguem o ve.
-  #
-  # Ela falha justamente quando mais importa: o CGI de importacao roda como o
-  # usuario do servidor web, e html/ pertence ao usuario do produto. Antes isto
-  # era "cp ... 2>/dev/null" seguido de "map published" incondicional, de modo
-  # que uma importacao dizia ter funcionado e a tela continuava igual.
-  publicados=0
-  falhas=""
+  # O mapa e servido pelo CGI (topology.sh?fmt=data), que consulta a ACL, a
+  # partir de topology/topologia.json. Ele NAO e mais copiado para o diretorio
+  # web: la qualquer usuario autenticado o leria, de qualquer grupo.
+  # Copias de versoes anteriores sao removidas a cada construcao.
+  expostas=""
   for d in "$INPUTDIR/html" "$INPUTDIR/www" "$WEBDIR"; do
-    [ -n "$d" ] && [ -d "$d" ] || continue
-    # sem -p: preservar o dono falharia para o usuario do servidor web, e o
-    # que interessa e o conteudo
-    if cp "$TOPO/topologia.json" "$d/topologia.json" 2>/dev/null; then
-      publicados=$((publicados + 1))
-    else
-      falhas="$falhas $d"
-    fi
+    [ -n "$d" ] && [ -e "$d/topologia.json" ] || continue
+    rm -f "$d/topologia.json" 2>/dev/null || expostas="$expostas $d/topologia.json"
   done
-
-  if [ -n "$falhas" ]; then
-    echo "topology: NAO consegui publicar o mapa em:$falhas"
-    echo "topology: o mapa novo esta em $TOPO/topologia.json, mas a pagina le"
-    echo "topology: do diretorio web - ela continuara mostrando o anterior."
-    echo "topology: quem rodou isto foi $(id -un); para a importacao pela GUI"
-    echo "topology: o arquivo precisa ser gravavel pelo usuario do servidor web:"
-    for d in $falhas; do
-      echo "topology:   chmod g+w $d/topologia.json"
-    done
-    echo "$(date '+%Y-%m-%d %H:%M:%S') topology: falha ao publicar em$falhas" >> "$LOG"
+  if [ -n "$expostas" ]; then
+    echo "topology: ATENCAO: copia publica do mapa que nao consegui remover:$expostas"
+    echo "topology: ela e legivel por qualquer usuario autenticado (fora da ACL)."
+    echo "topology: quem rodou isto foi $(id -un); remova com o dono do arquivo."
+    echo "$(date '+%Y-%m-%d %H:%M:%S') topology: copia publica nao removida:$expostas" >> "$LOG"
   fi
-  if [ "$publicados" -gt 0 ]; then
-    echo "$(date '+%Y-%m-%d %H:%M:%S') topology: mapa publicado em $publicados local(is)" >> "$LOG"
-  fi
+  # a linha abaixo e a que o coleta-automatica.sh confere para dar a
+  # publicacao como feita
+  echo "$(date '+%Y-%m-%d %H:%M:%S') topology: mapa publicado em 1 local(is)" >> "$LOG"
 else
   echo "topology: o mapa novo nao passou na validacao, mantendo o anterior."
   echo "topology:   $erro_json"

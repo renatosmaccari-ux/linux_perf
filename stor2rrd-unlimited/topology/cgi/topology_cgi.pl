@@ -83,14 +83,90 @@ sub tail_log {
   return join( "", @l );
 }
 
+# ------------------------------------------------------------------ acesso
+# O mapa nao e mais um arquivo estatico no diretorio web: la qualquer usuario
+# autenticado o lia, de qualquer grupo, e a ACL do produto nao o alcancava.
+# Agora so este CGI o entrega, e so a quem a ACL permite.
+#   - sem controle de acesso (XORUX_ACCESS_CONTROL ausente): tudo liberado,
+#     como antes
+#   - com ele: admins leem e gravam; ReadOnly le; qualquer outro grupo e
+#     recusado; falha ao carregar a ACL tambem recusa (nunca libera por erro)
+sub acesso {
+  return ( 1, 1 ) unless $ENV{XORUX_ACCESS_CONTROL};
+  my ( $ler, $gravar ) = ( 0, 0 );
+  my $ok = eval {
+    push @INC, "$basedir/bin";
+    require ACL;
+    my $acl = ACL->new;
+    if    ( $acl->isAdmin )    { ( $ler, $gravar ) = ( 1, 1 ) }
+    elsif ( $acl->isReadOnly ) { $ler = 1 }
+    1;
+  };
+  if ( !$ok ) {
+    my $e = $@ || "erro desconhecido";
+    $e =~ s/\s+/ /g;
+    if ( open( my $lg, ">>", $logfile ) ) {
+      print $lg scalar(localtime) . " topology_cgi: ACL indisponivel, acesso negado: $e\n";
+      close $lg;
+    }
+    return ( 0, 0 );
+  }
+  return ( $ler, $gravar );
+}
+
+# Alteracoes so valem se o pedido partiu desta mesma origem. O navegador
+# reenvia o login sozinho, entao sem isto um link em outra pagina bastava para
+# remover arquivo ou reconstruir o mapa. Sem Origin nem Referer, recusa.
+sub mesma_origem {
+  my $host = lc( $ENV{HTTP_HOST} || "" );
+  return 0 unless length $host;
+  for my $h ( $ENV{HTTP_ORIGIN}, $ENV{HTTP_REFERER} ) {
+    next unless defined $h && length $h;
+    my ($auth) = $h =~ m{^https?://([^/?#]+)}i;
+    return 0 unless defined $auth;
+    return lc($auth) eq $host ? 1 : 0;
+  }
+  return 0;
+}
+
+my ( $PODE_LER, $PODE_GRAVAR ) = acesso();
+if ( !$PODE_LER ) {
+  print "Status: 403 Forbidden\nContent-type: text/plain; charset=utf-8\nCache-Control: no-store\n\n";
+  print "Acesso negado: a topologia e restrita a administradores e ao perfil ReadOnly.\n";
+  exit 0;
+}
+my $MUDAR_OK = ( $PODE_GRAVAR && mesma_origem() ) ? 1 : 0;
+
+# O mapa, para a pagina do grafo. Fica aqui, depois da checagem de acesso.
+if ( param_of("fmt") eq "data" ) {
+  if ( open( my $jh, "<", "$topodir/topologia.json" ) ) {
+    binmode $jh;
+    print "Content-type: application/json; charset=utf-8\nCache-Control: no-store\n\n";
+    local $/ = \65536;
+    print while <$jh>;
+    close $jh;
+  }
+  else {
+    print "Status: 404 Not Found\nContent-type: text/plain; charset=utf-8\n\nMapa ainda nao construido.\n";
+  }
+  exit 0;
+}
+
 # ------------------------------------------------------------------ actions
 my @msg;
 
 mkdir $topodir unless -d $topodir;
 mkdir $updir   unless -d $updir;
 
-if ( defined $ENV{CONTENT_TYPE} && $ENV{CONTENT_TYPE} =~ /multipart\/form-data/ ) {
+if ( defined $ENV{CONTENT_TYPE} && $ENV{CONTENT_TYPE} =~ /multipart\/form-data/ && !$MUDAR_OK ) {
+  push @msg, [ "erro", "Sem permissao para enviar arquivos (apenas administradores, e so a partir desta pagina)." ];
+}
+elsif ( defined $ENV{CONTENT_TYPE} && $ENV{CONTENT_TYPE} =~ /multipart\/form-data/ ) {
   require CGI;
+  {
+    no warnings 'once';
+    $CGI::POST_MAX = $MAX_BYTES + 1048576;
+  }
   my $cgi  = CGI->new;
   my $name = safe_name( scalar $cgi->param('arquivo') );
   my $fh   = $cgi->upload('arquivo');
@@ -123,9 +199,15 @@ if ( defined $ENV{CONTENT_TYPE} && $ENV{CONTENT_TYPE} =~ /multipart\/form-data/ 
         push @msg, [ "erro", "Arquivo vazio." ];
       }
       else {
-        rename( "$dest.parcial", $dest );
-        chmod 0664, $dest;
-        push @msg, [ "ok", "Recebido: $name (" . int( $total / 1024 ) . " KB)." ];
+        if ( rename( "$dest.parcial", $dest ) ) {
+          chmod 0664, $dest;
+          push @msg, [ "ok", "Recebido: $name (" . int( $total / 1024 ) . " KB)." ];
+        }
+        else {
+          my $e = $!;
+          unlink "$dest.parcial";
+          push @msg, [ "erro", "Nao consegui gravar $name: $e" ];
+        }
       }
     }
     else {
@@ -135,6 +217,11 @@ if ( defined $ENV{CONTENT_TYPE} && $ENV{CONTENT_TYPE} =~ /multipart\/form-data/ 
 }
 
 my $cmd = param_of("cmd");
+
+if ( ( $cmd eq "remover" || $cmd eq "rebuild" ) && !$MUDAR_OK ) {
+  push @msg, [ "erro", "Sem permissao para esta acao (apenas administradores, e so a partir desta pagina)." ];
+  $cmd = "";
+}
 
 if ( $cmd eq "remover" ) {
   my $alvo = safe_name( param_of("f") );
@@ -210,24 +297,10 @@ if ( -r "$topodir/topologia.json" ) {
   }
 }
 
-# O grafo nao le este arquivo: le o topologia.json do diretorio web, para onde
-# o mapa e copiado no fim da reconstrucao. Quando essa copia falha, esta pagina
-# mostra o mapa novo e o grafo continua no antigo - sem nada dizendo por que os
-# numeros nao batem.
-my $publicado_nos = -1;
-my $publicado_quando = "";
-for my $d ( "$basedir/www", "$basedir/html" ) {
-  next unless -r "$d/topologia.json";
-  my @st = stat("$d/topologia.json");
-  $publicado_quando = scalar localtime( $st[9] );
-  if ( open( my $ph, "<", "$d/topologia.json" ) ) {
-    local $/;
-    my $raw = <$ph>;
-    close($ph);
-    $publicado_nos = () = $raw =~ /"id":/g;
-  }
-  last;
-}
+# Uma copia estatica do mapa no diretorio web contorna a ACL: qualquer usuario
+# autenticado a le. O grafo agora busca o mapa neste CGI; se a copia ainda
+# existir (instalacao antiga), a pagina avisa.
+my @copias_expostas = grep { -e "$_/topologia.json" } ( "$basedir/www", "$basedir/html" );
 
 print "Content-type: text/html; charset=utf-8\n\n";
 print <<"HEAD";
@@ -292,10 +365,11 @@ print <<"ESTADO";
   <div style="min-width:220px"><b style="font-size:13px;font-weight:400">@{[ esc($quando) || "nunca construido" ]}</b><span>ultima construcao</span></div>
 </div>
 <p class="nota">O mapa tambem e reconstruido sozinho ao fim de cada ciclo de coleta.</p>
-@{[ $publicado_nos >= 0 && $publicado_nos != $nos
-    ? qq{<div class="msg erro">O grafo esta mostrando um mapa mais antigo: }
-      . qq{$publicado_nos no(s), de $publicado_quando. A copia para o diretorio }
-      . qq{web nao esta funcionando - veja logs/topology.log.</div>}
+@{[ @copias_expostas
+    ? qq{<div class="msg erro">Existe uma copia publica do mapa em }
+      . esc( join( ", ", map { "$_/topologia.json" } @copias_expostas ) )
+      . qq{. Ela e legivel por qualquer usuario autenticado, fora da ACL. }
+      . qq{Remova-a e reinstale a pagina (apply.sh) para o grafo ler pelo CGI.</div>}
     : "" ]}
 <p class="nota">O numero acima e o total de nos do arquivo. O cabecalho do grafo
 mostra <i>ativos</i>, que desconta servidores de DR, desativados, frames e

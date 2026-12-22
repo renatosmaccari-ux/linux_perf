@@ -449,7 +449,7 @@ therefore does four things:
 
 | | |
 |---|---|
-| `html/topologia.html` + `html/topologia.json` | the page and its data |
+| `html/topologia.html` | the page; its data is served by the CGI (`topology.sh?fmt=data`), checked against the ACL |
 | `www/` | same two files, so it works before the next installer run |
 | `html/menu_default.txt` | `T:topo:` entry, used until the installer has run |
 | the installer | one `cp … $WEBDIR/` line and one `menu "$type_tmenu"` line |

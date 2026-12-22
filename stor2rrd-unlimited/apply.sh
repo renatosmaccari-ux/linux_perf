@@ -750,6 +750,13 @@ add_topology() {
   cgiweb=$(basename "$CGIDIR")
   sed "s|__TOPO_CGI__|/$cgiweb/topology.sh|g" \
     "$TOPO_SRC/topologia.html" > "$S2R/html/topologia.html"
+  # paginas ja construidas buscam o mapa como arquivo estatico; passam a busca-lo
+  # pelo CGI, que consulta a ACL
+  sed -i "s|\"topologia\.json?t=\"|\"/$cgiweb/topology.sh?fmt=data\&t=\"|" "$S2R/html/topologia.html"
+  if grep -q 'topologia\.json?t=' "$S2R/html/topologia.html"; then
+    echo "apply.sh: topologia.html ainda busca o mapa como arquivo estatico" >&2
+    return 1
+  fi
   if grep -q '__TOPO_CGI__' "$S2R/html/topologia.html"; then
     echo "apply.sh: could not set the CGI path in topologia.html" >&2
     return 1
@@ -777,24 +784,29 @@ add_topology() {
       || { echo "apply.sh: nao consegui corrigir o ponteiro: $saida" >&2; return 1; }
   fi
 
-  # never overwrite a map the site has already built
-  [ -f "$S2R/html/topologia.json" ] || cp -p "$TOPO_SRC/topologia.json" "$S2R/html/"
-  # A importacao pela GUI roda como o usuario do servidor web e republica o
-  # mapa aqui. Sem escrita de grupo a copia falha, o JSON novo fica so em
-  # topology/ e a pagina - que le deste diretorio - continua mostrando o
-  # anterior, sem nada na tela dizendo por que.
-  chmod g+w "$S2R/html/topologia.json" 2>/dev/null || true
+  # O mapa nao fica mais no diretorio web: la qualquer usuario autenticado o
+  # le, de qualquer grupo, fora da ACL. Quem o entrega e o CGI (fmt=data),
+  # que consulta a ACL, a partir de topology/topologia.json. Copias de
+  # instalacoes anteriores sao removidas.
+  for d in "$S2R/html" "$S2R/www"; do
+    if [ -e "$d/topologia.json" ]; then
+      if rm -f "$d/topologia.json" 2>/dev/null; then
+        echo "  removed  : ${d#$S2R/}/topologia.json (copia publica, fora da ACL)"
+      else
+        echo "apply.sh: NAO consegui remover $d/topologia.json - ele e legivel por qualquer" >&2
+        echo "          usuario autenticado. Remova: rm -f $d/topologia.json" >&2
+      fi
+    fi
+  done
   # o mesmo vale para o log: a coleta escreve nele como o usuario do produto e
   # a importacao pela GUI como o do servidor web
   if [ -d "$S2R/logs" ]; then
     [ -f "$S2R/logs/topology.log" ] || : > "$S2R/logs/topology.log"
     chmod g+w "$S2R/logs/topology.log" 2>/dev/null || true
   fi
-  echo "  installed: html/topologia.html, html/topologia.json"
+  echo "  installed: html/topologia.html (o mapa e servido pelo CGI)"
   if [ -d "$S2R/www" ]; then
     cp -p "$S2R/html/topologia.html" "$S2R/www/"
-    [ -f "$S2R/www/topologia.json" ] || cp -p "$TOPO_SRC/topologia.json" "$S2R/www/"
-    chmod g+w "$S2R/www/topologia.json" 2>/dev/null || true
   fi
 
   # ------------------------------------------------- the pipeline that feeds it
@@ -922,6 +934,11 @@ SHIM
 
   [ -f "$INSTALLER" ] || { echo "apply.sh: no GUI installer found, menu not registered" >&2; return 1; }
   if grep -q 'xoruxfork topology' "$INSTALLER"; then
+    # versoes anteriores faziam o instalador copiar o mapa para o diretorio web
+    if grep -q 'topologia\.json.*xoruxfork topology' "$INSTALLER"; then
+      sed -i '/topologia\.json.*xoruxfork topology/d' "$INSTALLER" \
+        && echo "  menu     : ${INSTALLER#$S2R/} nao copia mais o mapa para o diretorio web"
+    fi
     echo "  menu     : ${INSTALLER#$S2R/} already registered"
     return 0
   fi
@@ -932,8 +949,7 @@ SHIM
     # 1. have the installer copy the page into the web directory
     my $copied = 0;
     $copied = 1 if s{(\n\s*cp [^\n]*not.implemented[^\n]*WEBDIR[^\n]*\n)}
-                    {$1 . qq(cp "\$INPUTDIR/html/topologia.html" "\$WEBDIR/"   # xoruxfork topology\n)
-                        . qq([ -f "\$WEBDIR/topologia.json" ] || cp "\$INPUTDIR/html/topologia.json" "\$WEBDIR/"   # xoruxfork topology\n)}e;
+                    {$1 . qq(cp "\$INPUTDIR/html/topologia.html" "\$WEBDIR/"   # xoruxfork topology\n)}e;
     # 2. register both pages in the tools menu
     my $linked = 0;
     $linked = 1 if s{(\n([ \t]*)menu "\$type_tmenu" "(?:logs|errcgi)"([^\n]*)\n)}{

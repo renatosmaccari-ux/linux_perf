@@ -61,7 +61,7 @@ fi
 echo
 echo "-- o grafo tem dados? --"
 JS=""
-for c in "$INPUTDIR/topology/topologia.json" "$INPUTDIR/html/topologia.json"; do
+for c in "$INPUTDIR/topology/topologia.json"; do
   [ -f "$c" ] || continue
   JS=$c
   n=$(tr -d ' \n' < "$c" | sed 's/.*"nodes":\[\([^]]*\)\].*/\1/' | tr ',' '\n' | grep -c '"id"' 2>/dev/null)
@@ -73,6 +73,14 @@ for c in "$INPUTDIR/topology/topologia.json" "$INPUTDIR/html/topologia.json"; do
   fi
 done
 [ -n "$JS" ] || falta "topologia.json (nenhum)"
+# copia publica = qualquer usuario autenticado le o mapa, fora da ACL
+for c in "$INPUTDIR/html/topologia.json" "$INPUTDIR/www/topologia.json"; do
+  [ -e "$c" ] || continue
+  falta "copia publica do mapa: ${c#$INPUTDIR/} (legivel por qualquer usuario, fora da ACL). Remova: rm -f $c"
+done
+if [ -f "$INPUTDIR/html/topologia.html" ] && grep -q 'topologia\.json?t=' "$INPUTDIR/html/topologia.html"; then
+  falta "html/topologia.html ainda busca o mapa como arquivo estatico: reinstale com apply.sh"
+fi
 
 echo
 echo "-- python: os coletores precisam de python3 --"

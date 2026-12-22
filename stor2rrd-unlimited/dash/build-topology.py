@@ -173,7 +173,10 @@ const D = await (async function(){
     // sem o parametro variavel o navegador serve o mapa anterior depois de
     // uma importacao: "no-cache" so revalida, e nem todo servidor manda
     // validadores
-    const r = await fetch("topologia.json?t=" + Date.now(), { cache: "no-store" });
+    // o mapa so sai pelo CGI, que consulta a ACL; o __TOPO_CGI__ e trocado
+    // pelo apply.sh. Um arquivo estatico no diretorio web ficaria legivel
+    // para qualquer usuario autenticado, de qualquer grupo.
+    const r = await fetch("__TOPO_CGI__?fmt=data&t=" + Date.now(), { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     if (!d || !d.nodes || d.nodes.length === 0) {
@@ -184,9 +187,10 @@ const D = await (async function(){
     alvo.insertAdjacentHTML("beforeend",
       '<div style="position:fixed;inset:0;display:grid;place-items:center;'
       + 'padding:24px;text-align:center;font:14px system-ui">'
-      + 'Nao foi possivel carregar <code>topologia.json</code>: '
+      + 'Nao foi possivel carregar o mapa: '
       + String(e).replace(/[<&]/g, c => c === "<" ? "&lt;" : "&amp;")
-      + '<br><br>O arquivo deve estar no mesmo diretorio desta pagina.</div>');
+      + '<br><br>Se o erro for HTTP 403, seu perfil nao tem acesso a topologia '
+      + '(apenas administradores e ReadOnly).</div>');
     throw e;
   }
 })();

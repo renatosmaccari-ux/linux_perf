@@ -93,8 +93,28 @@ other files in the same run still import. Nothing raises.
 The import lives **inside the map**: the panel has an Inventário section whose
 button opens a dialog, posts the file to the CGI, and reloads once the rebuild
 answers, so enriching the data never means leaving the graph. The page fetches
-`topologia.json` with a changing query parameter, because after an import a
-cached copy would show the previous map.
+the map from the CGI (`topology.sh?fmt=data`) with a changing query parameter,
+because after an import a cached copy would show the previous map.
+
+**Access control.** The map is **not** a static file in the web directory: a
+copy there is readable by any authenticated user of any ACL group, and the
+product's ACL never reaches static files. Only the CGI serves it, from
+`topology/topologia.json`:
+
+| ACL state | read the map / page | upload, remove, rebuild |
+|---|---|---|
+| `XORUX_ACCESS_CONTROL` not set (no ACL) | everyone | everyone (same origin only) |
+| active, group `admins` | yes | yes (same origin only) |
+| active, group `ReadOnly` | yes | no |
+| active, any other group | no (403) | no |
+| active, ACL cannot be loaded | no (403) | no |
+
+Changes also require the request to carry an `Origin` or `Referer` of the same
+host, which stops a link on another site from removing a file or triggering a
+rebuild through the browser's saved login. Behind a reverse proxy that rewrites
+`Host`, that check fails closed: the page still shows, changes are refused.
+Old copies in `html/` and `www/` are removed on every build and by `apply.sh`;
+`verifica-topologia.sh` reports any that remain.
 
 **Observed connections.** The collector kits emit
 `categoria,escopo,chave,valor` rows; the builder reads the `conexao` and `meta`
