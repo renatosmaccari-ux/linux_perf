@@ -204,8 +204,7 @@ if [ "$MODO" = teste ]; then
     t_ok "as coletas existentes podem ser removidas pela retencao"
   fi
   # arquivos que ja existem e que a reconstrucao regrava no mesmo lugar
-  for f in "$TOPO/topologia.json" "$FACTS/inventory.csv" "$INPUTDIR/logs/topology.log" \
-           "$INPUTDIR/html/topologia.json" "$INPUTDIR/www/topologia.json"; do
+  for f in "$TOPO/topologia.json" "$FACTS/inventory.csv" "$INPUTDIR/logs/topology.log"; do
     [ -e "$f" ] || continue
     if [ -w "$f" ]; then t_ok "regrava $(printf '%s' "$f" | sed "s|$INPUTDIR/||")"
     else t_falta "nao regrava $f (dono: $(ls -ld "$f" | awk '{print $3":"$4}'))" "chgrp $grupo $f && chmod g+w $f"; fi
@@ -292,6 +291,21 @@ if [ "$MODO" = teste ]; then
 fi
 
 # ------------------------------------------------------------------ trava
+# O pid fica em tmp/, que sobrevive ao reboot. Depois de uma queda o mesmo
+# numero pode pertencer a OUTRO programa; "o pid existe" nao basta, ele tem de
+# ser esta coleta. Sem isso a coleta de domingo era pulada em silencio.
+pid_vivo() {
+  [ -n "$1" ] || return 1
+  if [ -r "/proc/$1/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'coleta-automatica'
+    return $?
+  fi
+  # com /proc montado, a ausencia de /proc/<pid> e a prova de que morreu;
+  # kill -0 falharia por EPERM para processo de outro usuario
+  [ -d /proc/self ] && return 1
+  kill -0 "$1" 2>/dev/null
+}
+
 pega_trava() {
   mkdir -p "$INPUTDIR/tmp" 2>/dev/null
   if mkdir "$LOCK" 2>/dev/null; then
@@ -299,12 +313,28 @@ pega_trava() {
     return 0
   fi
   outro=$(cat "$LOCK/pid" 2>/dev/null)
-  # kill -0 falha com EPERM quando o dono e outro usuario: /proc desempata
-  if [ -n "$outro" ] && { kill -0 "$outro" 2>/dev/null || [ -d "/proc/$outro" ]; }; then
-    return 1
-  fi
+  # quem acabou de criar a trava ainda nao gravou o pid: espera um pouco em vez
+  # de tomar a trava dele
+  _n=0
+  while [ -z "$outro" ] && [ -d "$LOCK" ] && [ "$_n" -lt 5 ]; do
+    sleep 1
+    outro=$(cat "$LOCK/pid" 2>/dev/null)
+    _n=$((_n + 1))
+  done
+  pid_vivo "$outro" && return 1
   log "trava orfa (pid ${outro:-desconhecido}), removendo"
-  rm -rf "${LOCK:?}"
+  # mv e atomico: de dois processos que julgam a trava orfa, so um a leva. Se o
+  # que veio no mv nao e a trava que julgamos orfa (alguem a refez no meio),
+  # devolve.
+  mv "$LOCK" "$LOCK.orfa.$$" 2>/dev/null
+  if [ -d "$LOCK.orfa.$$" ]; then
+    _p2=$(cat "$LOCK.orfa.$$/pid" 2>/dev/null)
+    if [ "$_p2" != "$outro" ]; then
+      mv "$LOCK.orfa.$$" "$LOCK" 2>/dev/null || rm -rf "${LOCK:?}.orfa.$$"
+      return 1
+    fi
+    rm -rf "${LOCK:?}.orfa.$$"
+  fi
   if mkdir "$LOCK" 2>/dev/null; then
     echo $$ > "$LOCK/pid"
     return 0
