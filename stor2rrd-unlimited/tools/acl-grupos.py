@@ -75,7 +75,10 @@ def main():
                     help="VMs VMware liberadas ao grupo; CSV 'cluster,vm' (substitui ACL.vms do grupo)")
     ap.add_argument("--remover", action="append", default=[], metavar="Nome",
                     help="remove grupo sem membros (recusa se houver usuarios nele)")
-    ap.add_argument("--atualizar", action="store_true", help="troca o ACL de grupo ja existente")
+    ap.add_argument("--atualizar", action="store_true",
+                    help="troca o ACL de grupo ja existente (vale para TODOS os --grupo desta execucao)")
+    ap.add_argument("--ignorar-dono", action="store_true",
+                    help="grava mesmo se nao der para manter o dono do users.json (nao recomendado)")
     ap.add_argument("--forcar-cgroup", action="store_true", help="aceita custom group inexistente")
     ap.add_argument("--aplicar", action="store_true")
     a = ap.parse_args()
@@ -141,6 +144,11 @@ def main():
         sys.exit("erro: users.json sem o bloco 'groups'; nada alterado")
     novo = copy.deepcopy(orig)
     mudou = []
+    def resumo(cg, sec, vmsd):
+        ligadas = sorted(k for k, v in (sec or {}).items() if v)
+        nvms = sum(len(x) for x in vmsd.values()) if vmsd is not None else "-"
+        return "cgroups=%s secoes=%s vms=%s" % (cg, ligadas, nvms)
+
     for nome, cg in novos.items():
         g = novo["groups"].get(nome)
         acl = {"lpars": {}, "vms": {}, "pools": {}, "cgroups": cg, "solo": {}}
@@ -152,12 +160,19 @@ def main():
             acl["vms"] = vmsd
         if g is None:
             novo["groups"][nome] = {"ACL": acl, "description": descs.get(nome, "Grupo " + nome)}
-            mudou.append("criar   %-20s cgroups=%s secoes=%s vms=%s" % (nome, cg, sorted(k for k, v in (sec or {}).items() if v), sum(len(x) for x in (vmsd or {}).values()) if vmsd is not None else "-"))
-        elif (g.get("ACL", {}).get("cgroups") == cg and nome not in descs
-              and (sec is None or g.get("ACL", {}).get("sections") == sec)
-              and (vmsd is None or g.get("ACL", {}).get("vms") == vmsd)):
+            mudou.append("criar   %-20s %s" % (nome, resumo(cg, sec, vmsd)))
+            continue
+        atual = g.get("ACL", {})
+        mesmo_acl = (atual.get("cgroups") == cg
+                     and (sec is None or atual.get("sections") == sec)
+                     and (vmsd is None or atual.get("vms") == vmsd))
+        mesma_desc = nome not in descs or g.get("description") == descs[nome]
+        if mesmo_acl and mesma_desc:
             print("igual   %-20s (ja existe com o mesmo ACL)" % nome)
-        elif a.atualizar:
+        elif not a.atualizar:
+            print("existe  %-20s com %s diferente; use --atualizar para trocar"
+                  % (nome, "ACL" if not mesmo_acl else "descricao"))
+        else:
             g["ACL"] = acl if "ACL" not in g else dict(g["ACL"], cgroups=cg)
             if sec:
                 g["ACL"]["sections"] = sec
@@ -165,9 +180,7 @@ def main():
                 g["ACL"]["vms"] = vmsd
             if nome in descs:
                 g["description"] = descs[nome]
-            mudou.append("atualiz %-20s cgroups=%s secoes=%s vms=%s" % (nome, cg, sorted(k for k, v in (sec or {}).items() if v), sum(len(x) for x in (vmsd or {}).values()) if vmsd is not None else "-"))
-        else:
-            print("existe  %-20s com ACL diferente; use --atualizar para trocar" % nome)
+            mudou.append("atualiz %-20s %s" % (nome, resumo(cg, sec, vmsd)))
     for r in a.remover:
         if r not in novo["groups"]:
             print("ausente %-20s (nada a remover)" % r)
@@ -196,8 +209,11 @@ def main():
             sys.exit("erro interno: grupo '%s' mudou; abortado" % g)
 
     st = os.stat(arq)
-    bak = "%s.bak-%s" % (arq, time.strftime("%Y%m%d_%H%M%S"))
-    shutil.copy2(arq, bak)
+    bak = "%s.bak-%s-%d" % (arq, time.strftime("%Y%m%d_%H%M%S"), os.getpid())
+    try:
+        shutil.copy2(arq, bak)
+    except OSError as e:
+        sys.exit("erro: nao consegui criar o backup (%s); nada foi alterado" % e)
     fd, tmp = tempfile.mkstemp(prefix=".users.json.", dir=cfgdir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -206,8 +222,15 @@ def main():
         if carrega(tmp) != novo:
             raise RuntimeError("releitura do temporario difere do esperado")
         os.chmod(tmp, st.st_mode & 0o7777)
-        if os.geteuid() == 0:
+        try:
             os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+        nst = os.stat(tmp)
+        if (nst.st_uid, nst.st_gid) != (st.st_uid, st.st_gid) and not a.ignorar_dono:
+            raise RuntimeError(
+                "nao consigo manter o dono do users.json (%d:%d); o servidor web perderia a escrita. "
+                "Rode como root ou como o dono do arquivo (ou use --ignorar-dono)" % (st.st_uid, st.st_gid))
         if sha(arq) != antes_hash:
             raise RuntimeError("users.json mudou durante a execucao (outra gravacao); nada foi trocado")
         os.replace(tmp, arq)
