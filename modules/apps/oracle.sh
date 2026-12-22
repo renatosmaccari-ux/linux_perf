@@ -13,8 +13,12 @@ app_oracle_detect() {
   pgrep -f 'ora_pmon_' &>/dev/null
 }
 
+# O SID sai da linha de comando de processos, que qualquer usuario local pode
+# forjar, e depois entra em eval e em "sudo -u oracle bash -c". So passa o que
+# tem forma de SID; o resto e descartado.
 _ora_sids() {
-  pgrep -fa 'ora_pmon_' 2>/dev/null | sed -E 's#.*ora_pmon_##' | awk '{print $1}' | sort -u
+  pgrep -fa 'ora_pmon_' 2>/dev/null | sed -E 's#.*ora_pmon_##' | awk '{print $1}' \
+    | grep -E '^[A-Za-z0-9_+#.-]{1,64}$' | sort -u
 }
 
 _ora_home_for_sid() {
@@ -24,6 +28,8 @@ _ora_home_for_sid() {
     pid=$(pgrep -f "ora_pmon_${sid}" | head -1)
     [[ -n "$pid" ]] && home=$(readlink -f "/proc/$pid/cwd" 2>/dev/null | sed -E 's#/dbs$##')
   fi
+  # idem: o caminho pode vir de /proc/<pid>/cwd de um processo forjado
+  [[ "$home" =~ ^/[A-Za-z0-9_./+-]+$ ]] || home=""
   echo "$home"
 }
 
@@ -31,6 +37,9 @@ _ora_home_for_sid() {
 _ora_sql() {
   local sid="$1" home="$2" sql="$3"
   is_cmd sudo || return 1
+  # defesa em profundidade: os valores abaixo entram em "bash -c" como root
+  [[ "$sid"  =~ ^[A-Za-z0-9_+#.-]{1,64}$ ]] || return 1
+  [[ "$home" =~ ^/[A-Za-z0-9_./+-]+$ ]]     || return 1
   sudo -n -u "$ORACLE_OS_USER" bash -c "
     export ORACLE_SID='$sid' ORACLE_HOME='$home' PATH=\"$home/bin:\$PATH\" LD_LIBRARY_PATH=\"$home/lib\"
     sqlplus -s /nolog <<'SQLEOF'
